@@ -7,16 +7,16 @@ import (
 )
 
 func main() {
-	// Initialize the Gin router
-	r := gin.Default()
+	// Creates a Gin router with logger and recovery middleware
+	router := gin.Default()
 
-	// Define a simple GET route
-	r.GET("/ping", func(c *gin.Context) {
+	// Health check route
+	router.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
-			"message": "pong",
+			"status": "ok",
 		})
 	})
 
-	// Run the server (listens on 0.0.0.0:8080 by default)
-	r.Run()
+	// Start server on port 8080
+	router.Run(":8080")
 }
