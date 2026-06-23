@@ -1,22 +1,103 @@
 package main
 
 import (
+	"context"
+	"database/sql"
+	"fmt"
 	"net/http"
+	"os"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	_ "github.com/go-sql-driver/mysql"
+	"github.com/redis/go-redis/v9"
 )
 
+func getEnv(key string, fallback string) string {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+func connectMySQL() (*sql.DB, error) {
+	user := getEnv("MYSQL_USER", "root")
+	password := getEnv("MYSQL_PASSWORD", "password")
+	host := getEnv("MYSQL_HOST", "mysql")
+	port := getEnv("MYSQL_PORT", "3306")
+	database := getEnv("MYSQL_DATABASE", "url_shortener")
+
+	dsn := fmt.Sprintf(
+		"%s:%s@tcp(%s:%s)/%s?parseTime=true",
+		user,
+		password,
+		host,
+		port,
+		database,
+	)
+
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, err
+	}
+
+	return db, nil
+}
+
+func connectRedis() *redis.Client {
+	addr := getEnv("REDIS_ADDR", "redis:6379")
+
+	client := redis.NewClient(&redis.Options{
+		Addr: addr,
+	})
+
+	return client
+}
+
 func main() {
-	// Creates a Gin router
+	port := getEnv("PORT", "8080")
+
+	db, err := connectMySQL()
+	if err != nil {
+		panic(err)
+	}
+	defer db.Close()
+
+	redisClient := connectRedis()
+	defer redisClient.Close()
+
 	router := gin.Default()
 
-	// Health check route
 	router.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{
-			"message": "Gin server is running",
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		mysqlStatus := "connected"
+		redisStatus := "connected"
+
+		if err := db.PingContext(ctx); err != nil {
+			mysqlStatus = "disconnected"
+		}
+
+		if err := redisClient.Ping(ctx).Err(); err != nil {
+			redisStatus = "disconnected"
+		}
+
+		statusCode := http.StatusOK
+		overallStatus := "ok"
+
+		if mysqlStatus != "connected" || redisStatus != "connected" {
+			statusCode = http.StatusServiceUnavailable
+			overallStatus = "error"
+		}
+
+		c.JSON(statusCode, gin.H{
+			"status": overallStatus,
+			"mysql":  mysqlStatus,
+			"redis":  redisStatus,
 		})
 	})
 
-	// Start server on port 8080
-	router.Run(":8080")
+	router.Run(":" + port)
 }
