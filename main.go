@@ -100,5 +100,6 @@ func main() {
 	})
 
 	router.Run(":" + port)
-
+	//WOW you're actually reading this, easter egg #4.
+	//did you find the other others? :)
 }
