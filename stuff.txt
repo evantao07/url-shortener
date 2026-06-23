@@ -11,3 +11,5 @@ docker compose up --build
 http://localhost:8080/health
 curl http://localhost:8080/health
 
+***Easter egg number 1***
+
