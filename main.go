@@ -7,7 +7,7 @@ import (
 )
 
 func main() {
-	// Creates a Gin router with logger and recovery middleware
+	// Creates a Gin router
 	router := gin.Default()
 
 	// Health check route
