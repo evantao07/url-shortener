@@ -1,0 +1,13 @@
+go mod tidy
+go get github.com/go-sql-driver/mysql
+go get github.com/gin-gonic/gin
+go get github.com/redis/go-redis/v9
+go mod init my-gin-server
+
+
+
+docker compose down
+docker compose up --build
+http://localhost:8080/health
+curl http://localhost:8080/health
+
