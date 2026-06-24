@@ -68,6 +68,9 @@ func main() {
 	defer redisClient.Close()
 
 	router := gin.Default()
+	if err := router.SetTrustedProxies(nil); err != nil {
+		panic(err)
+	}
 
 	router.GET("/health", func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
