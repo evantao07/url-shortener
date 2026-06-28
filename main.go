@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"fmt"
 	"net/http"
@@ -62,6 +63,8 @@ type shortenRequest struct {
 
 type shortenResponse struct {
 	OriginalURL string `json:"original_url"`
+	ShortCode   string `json:"short_code"`
+	ShortURL    string `json:"short_url"`
 }
 
 func isValidURL(rawURL string) bool {
@@ -71,6 +74,21 @@ func isValidURL(rawURL string) bool {
 	}
 
 	return parsedURL.Scheme == "http" || parsedURL.Scheme == "https"
+}
+
+func generateShortCode(length int) (string, error) {
+	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+	bytes := make([]byte, length)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+
+	for i := range bytes {
+		bytes[i] = charset[int(bytes[i])%len(charset)]
+	}
+
+	return string(bytes), nil
 }
 
 func main() {
@@ -137,8 +155,21 @@ func main() {
 			return
 		}
 
+		shortCode, err := generateShortCode(6)
+
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to generate short code",
+			})
+			return
+		}
+
+		baseURL := getEnv("BASE_URL", "http://localhost:8080")
+
 		c.JSON(http.StatusOK, shortenResponse{
 			OriginalURL: req.URL,
+			ShortCode:   shortCode,
+			ShortURL:    baseURL + "/" + shortCode,
 		})
 	})
 
