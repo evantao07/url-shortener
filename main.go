@@ -10,8 +10,10 @@ import (
 	"os"
 	"time"
 
+	"errors"
+
 	"github.com/gin-gonic/gin"
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -91,6 +93,36 @@ func generateShortCode(length int) (string, error) {
 	return string(bytes), nil
 }
 
+func createShortLink(ctx context.Context, db *sql.DB, originalURL string) (string, error) {
+	const maxAttempts = 5
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		shortCode, err := generateShortCode(6)
+		if err != nil {
+			return "", err
+		}
+
+		_, err = db.ExecContext(
+			ctx,
+			"INSERT INTO urls (original_url, short_code) VALUES (?, ?)",
+			originalURL,
+			shortCode,
+		)
+		if err == nil {
+			return shortCode, nil
+		}
+
+		var mysqlErr *mysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+			continue
+		}
+
+		return "", err
+	}
+
+	return "", errors.New("failed to generate unique short code")
+}
+
 func main() {
 	port := getEnv("PORT", "8080")
 
@@ -155,11 +187,13 @@ func main() {
 			return
 		}
 
-		shortCode, err := generateShortCode(6)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
 
+		shortCode, err := createShortLink(ctx, db, req.URL)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "failed to generate short code",
+				"error": "failed to create short link",
 			})
 			return
 		}
