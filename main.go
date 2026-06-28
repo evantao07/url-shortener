@@ -64,12 +64,28 @@ func connectRedis() *redis.Client {
 type shortenRequest struct {
 	URL         string `json:"url" binding:"required"`
 	CustomAlias string `json:"custom_alias"`
+	ExpiresAt   string `json:"expires_at"`
 }
 
 type shortenResponse struct {
 	OriginalURL string `json:"original_url"`
 	ShortCode   string `json:"short_code"`
 	ShortURL    string `json:"short_url"`
+}
+
+type statsResponse struct {
+	ShortCode    string        `json:"short_code"`
+	OriginalURL  string        `json:"original_url"`
+	ClickCount   uint64        `json:"click_count"`
+	ExpiresAt    *time.Time    `json:"expires_at"`
+	RecentClicks []clickRecord `json:"recent_clicks"`
+}
+
+type clickRecord struct {
+	IPAddress string    `json:"ip_address"`
+	UserAgent string    `json:"user_agent"`
+	Referrer  string    `json:"referrer"`
+	ClickedAt time.Time `json:"clicked_at"`
 }
 
 func isValidURL(rawURL string) bool {
@@ -98,14 +114,15 @@ func generateShortCode(length int) (string, error) {
 
 var errAliasTaken = errors.New("custom alias is already taken")
 
-func createShortLink(ctx context.Context, db *sql.DB, originalURL string, customAlias string) (string, error) {
+func createShortLink(ctx context.Context, db *sql.DB, originalURL string, customAlias string, expiresAt *time.Time) (string, error) {
 	if customAlias != "" {
 		_, err := db.ExecContext(
 			ctx,
-			"INSERT INTO urls (original_url, short_code, is_custom_alias) VALUES (?, ?, ?)",
+			"INSERT INTO urls (original_url, short_code, is_custom_alias, expires_at) VALUES (?, ?, ?, ?)",
 			originalURL,
 			customAlias,
 			true,
+			expiresAt,
 		)
 		if err != nil {
 			var mysqlErr *mysql.MySQLError
@@ -129,9 +146,10 @@ func createShortLink(ctx context.Context, db *sql.DB, originalURL string, custom
 
 		_, err = db.ExecContext(
 			ctx,
-			"INSERT INTO urls (original_url, short_code) VALUES (?, ?)",
+			"INSERT INTO urls (original_url, short_code, expires_at) VALUES (?, ?, ?)",
 			originalURL,
 			shortCode,
+			expiresAt,
 		)
 		if err == nil {
 			return shortCode, nil
@@ -228,10 +246,31 @@ func main() {
 			return
 		}
 
+		var expiresAt *time.Time
+
+		if req.ExpiresAt != "" {
+			parsedExpiresAt, err := time.Parse(time.RFC3339, req.ExpiresAt)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error": "expires_at must be a valid RFC3339 timestamp",
+				})
+				return
+			}
+
+			if !parsedExpiresAt.After(time.Now().UTC()) {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error": "expires_at must be in the future",
+				})
+				return
+			}
+
+			expiresAt = &parsedExpiresAt
+		}
+
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
 
-		shortCode, err := createShortLink(ctx, db, req.URL, req.CustomAlias)
+		shortCode, err := createShortLink(ctx, db, req.URL, req.CustomAlias, expiresAt)
 		if err != nil {
 			if errors.Is(err, errAliasTaken) {
 				c.JSON(http.StatusConflict, gin.H{
@@ -255,19 +294,105 @@ func main() {
 		})
 	})
 
-	router.GET("/:shortCode", func(c *gin.Context) {
+	router.GET("/api/links/:shortCode/stats", func(c *gin.Context) {
 		shortCode := c.Param("shortCode")
 
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
 
 		var originalURL string
+		var clickCount uint64
+		var expiresAt sql.NullTime
 
 		err := db.QueryRowContext(
 			ctx,
-			"SELECT original_url FROM urls WHERE short_code = ?",
+			"SELECT original_url, click_count, expires_at FROM urls WHERE short_code = ?",
 			shortCode,
-		).Scan(&originalURL)
+		).Scan(&originalURL, &clickCount, &expiresAt)
+
+		if err == sql.ErrNoRows {
+			c.JSON(http.StatusNotFound, gin.H{
+				"error": "short link not found",
+			})
+			return
+		}
+
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to load link stats",
+			})
+			return
+		}
+
+		rows, err := db.QueryContext(
+			ctx,
+			`SELECT c.ip_address, c.user_agent, c.referrer, c.clicked_at
+		 FROM clicks c
+		 JOIN urls u ON c.url_id = u.id
+		 WHERE u.short_code = ?
+		 ORDER BY c.clicked_at DESC
+		 LIMIT 10`,
+			shortCode,
+		)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to load recent clicks",
+			})
+			return
+		}
+		defer rows.Close()
+
+		recentClicks := []clickRecord{}
+
+		for rows.Next() {
+			var click clickRecord
+
+			if err := rows.Scan(&click.IPAddress, &click.UserAgent, &click.Referrer, &click.ClickedAt); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{
+					"error": "failed to read recent clicks",
+				})
+				return
+			}
+
+			recentClicks = append(recentClicks, click)
+		}
+
+		if err := rows.Err(); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to read recent clicks",
+			})
+			return
+		}
+
+		var expiresAtResponse *time.Time
+		if expiresAt.Valid {
+			expiresAtResponse = &expiresAt.Time
+		}
+
+		c.JSON(http.StatusOK, statsResponse{
+			ShortCode:    shortCode,
+			OriginalURL:  originalURL,
+			ClickCount:   clickCount,
+			ExpiresAt:    expiresAtResponse,
+			RecentClicks: recentClicks,
+		})
+	})
+
+	router.GET("/:shortCode", func(c *gin.Context) {
+		shortCode := c.Param("shortCode")
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+
+		var urlID uint64
+		var originalURL string
+		var expiresAt sql.NullTime
+
+		err := db.QueryRowContext(
+			ctx,
+			"SELECT id, original_url, expires_at FROM urls WHERE short_code = ?",
+			shortCode,
+		).Scan(&urlID, &originalURL, &expiresAt)
 
 		if err == sql.ErrNoRows {
 			c.JSON(http.StatusNotFound, gin.H{
@@ -283,6 +408,13 @@ func main() {
 			return
 		}
 
+		if expiresAt.Valid && time.Now().UTC().After(expiresAt.Time) {
+			c.JSON(http.StatusGone, gin.H{
+				"error": "short link has expired",
+			})
+			return
+		}
+
 		_, err = db.ExecContext(
 			ctx,
 			"UPDATE urls SET click_count = click_count + 1 WHERE short_code = ?",
@@ -291,6 +423,21 @@ func main() {
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error": "failed to update click count",
+			})
+			return
+		}
+
+		_, err = db.ExecContext(
+			ctx,
+			"INSERT INTO clicks (url_id, ip_address, user_agent, referrer) VALUES (?, ?, ?, ?)",
+			urlID,
+			c.ClientIP(),
+			c.Request.UserAgent(),
+			c.Request.Referer(),
+		)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to record click",
 			})
 			return
 		}
