@@ -12,6 +12,8 @@ import (
 
 	"errors"
 
+	"regexp"
+
 	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
@@ -60,7 +62,8 @@ func connectRedis() *redis.Client {
 }
 
 type shortenRequest struct {
-	URL string `json:"url" binding:"required"`
+	URL         string `json:"url" binding:"required"`
+	CustomAlias string `json:"custom_alias"`
 }
 
 type shortenResponse struct {
@@ -93,7 +96,22 @@ func generateShortCode(length int) (string, error) {
 	return string(bytes), nil
 }
 
-func createShortLink(ctx context.Context, db *sql.DB, originalURL string) (string, error) {
+func createShortLink(ctx context.Context, db *sql.DB, originalURL string, customAlias string) (string, error) {
+	if customAlias != "" {
+		_, err := db.ExecContext(
+			ctx,
+			"INSERT INTO urls (original_url, short_code, is_custom_alias) VALUES (?, ?, ?)",
+			originalURL,
+			customAlias,
+			true,
+		)
+		if err != nil {
+			return "", err
+		}
+
+		return customAlias, nil
+	}
+
 	const maxAttempts = 5
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -121,6 +139,15 @@ func createShortLink(ctx context.Context, db *sql.DB, originalURL string) (strin
 	}
 
 	return "", errors.New("failed to generate unique short code")
+}
+
+func isValidAlias(alias string) bool {
+	if len(alias) < 3 || len(alias) > 32 {
+		return false
+	}
+
+	pattern := regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+	return pattern.MatchString(alias)
 }
 
 func main() {
@@ -187,10 +214,17 @@ func main() {
 			return
 		}
 
+		if req.CustomAlias != "" && !isValidAlias(req.CustomAlias) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": "custom_alias must be 3-32 characters and contain only letters, numbers, hyphens, or underscores",
+			})
+			return
+		}
+
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
 
-		shortCode, err := createShortLink(ctx, db, req.URL)
+		shortCode, err := createShortLink(ctx, db, req.URL, req.CustomAlias)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error": "failed to create short link",
