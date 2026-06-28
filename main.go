@@ -207,6 +207,37 @@ func main() {
 		})
 	})
 
+	router.GET("/:shortCode", func(c *gin.Context) {
+		shortCode := c.Param("shortCode")
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+
+		var originalURL string
+
+		err := db.QueryRowContext(
+			ctx,
+			"SELECT original_url FROM urls WHERE short_code = ?",
+			shortCode,
+		).Scan(&originalURL)
+
+		if err == sql.ErrNoRows {
+			c.JSON(http.StatusNotFound, gin.H{
+				"error": "short link not found",
+			})
+			return
+		}
+
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to look up short link",
+			})
+			return
+		}
+
+		c.Redirect(http.StatusFound, originalURL)
+	})
+
 	router.Run(":" + port)
 	//WOW you're actually reading this, easter egg #4.
 	//did you find the other others? :)
