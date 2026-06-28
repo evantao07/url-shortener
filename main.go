@@ -96,6 +96,8 @@ func generateShortCode(length int) (string, error) {
 	return string(bytes), nil
 }
 
+var errAliasTaken = errors.New("custom alias is already taken")
+
 func createShortLink(ctx context.Context, db *sql.DB, originalURL string, customAlias string) (string, error) {
 	if customAlias != "" {
 		_, err := db.ExecContext(
@@ -106,6 +108,11 @@ func createShortLink(ctx context.Context, db *sql.DB, originalURL string, custom
 			true,
 		)
 		if err != nil {
+			var mysqlErr *mysql.MySQLError
+			if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+				return "", errAliasTaken
+			}
+
 			return "", err
 		}
 
@@ -226,6 +233,13 @@ func main() {
 
 		shortCode, err := createShortLink(ctx, db, req.URL, req.CustomAlias)
 		if err != nil {
+			if errors.Is(err, errAliasTaken) {
+				c.JSON(http.StatusConflict, gin.H{
+					"error": "custom_alias is already taken",
+				})
+				return
+			}
+
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error": "failed to create short link",
 			})
