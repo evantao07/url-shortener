@@ -235,6 +235,18 @@ func main() {
 			return
 		}
 
+		_, err = db.ExecContext(
+			ctx,
+			"UPDATE urls SET click_count = click_count + 1 WHERE short_code = ?",
+			shortCode,
+		)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to update click count",
+			})
+			return
+		}
+
 		c.Redirect(http.StatusFound, originalURL)
 	})
 
