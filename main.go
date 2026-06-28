@@ -55,6 +55,14 @@ func connectRedis() *redis.Client {
 	return client
 }
 
+type shortenRequest struct {
+	URL string `json:"url" binding:"required"`
+}
+
+type shortenResponse struct {
+	OriginalURL string `json:"original_url"`
+}
+
 func main() {
 	port := getEnv("PORT", "8080")
 
@@ -99,6 +107,21 @@ func main() {
 			"status": overallStatus,
 			"mysql":  mysqlStatus,
 			"redis":  redisStatus,
+		})
+	})
+
+	router.POST("/api/shorten", func(c *gin.Context) {
+		var req shortenRequest
+
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": "url is required",
+			})
+			return
+		}
+
+		c.JSON(http.StatusOK, shortenResponse{
+			OriginalURL: req.URL,
 		})
 	})
 
