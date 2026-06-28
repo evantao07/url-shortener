@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 
@@ -63,6 +64,15 @@ type shortenResponse struct {
 	OriginalURL string `json:"original_url"`
 }
 
+func isValidURL(rawURL string) bool {
+	parsedURL, err := url.ParseRequestURI(rawURL)
+	if err != nil {
+		return false
+	}
+
+	return parsedURL.Scheme == "http" || parsedURL.Scheme == "https"
+}
+
 func main() {
 	port := getEnv("PORT", "8080")
 
@@ -116,6 +126,13 @@ func main() {
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"error": "url is required",
+			})
+			return
+		}
+
+		if !isValidURL(req.URL) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": "url must be a valid http or https URL",
 			})
 			return
 		}
