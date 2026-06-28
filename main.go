@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 
+	"errors"
+
 	"github.com/gin-gonic/gin"
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -53,6 +57,70 @@ func connectRedis() *redis.Client {
 	})
 
 	return client
+}
+
+type shortenRequest struct {
+	URL string `json:"url" binding:"required"`
+}
+
+type shortenResponse struct {
+	OriginalURL string `json:"original_url"`
+	ShortCode   string `json:"short_code"`
+	ShortURL    string `json:"short_url"`
+}
+
+func isValidURL(rawURL string) bool {
+	parsedURL, err := url.ParseRequestURI(rawURL)
+	if err != nil {
+		return false
+	}
+
+	return parsedURL.Scheme == "http" || parsedURL.Scheme == "https"
+}
+
+func generateShortCode(length int) (string, error) {
+	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+	bytes := make([]byte, length)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+
+	for i := range bytes {
+		bytes[i] = charset[int(bytes[i])%len(charset)]
+	}
+
+	return string(bytes), nil
+}
+
+func createShortLink(ctx context.Context, db *sql.DB, originalURL string) (string, error) {
+	const maxAttempts = 5
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		shortCode, err := generateShortCode(6)
+		if err != nil {
+			return "", err
+		}
+
+		_, err = db.ExecContext(
+			ctx,
+			"INSERT INTO urls (original_url, short_code) VALUES (?, ?)",
+			originalURL,
+			shortCode,
+		)
+		if err == nil {
+			return shortCode, nil
+		}
+
+		var mysqlErr *mysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+			continue
+		}
+
+		return "", err
+	}
+
+	return "", errors.New("failed to generate unique short code")
 }
 
 func main() {
@@ -99,6 +167,43 @@ func main() {
 			"status": overallStatus,
 			"mysql":  mysqlStatus,
 			"redis":  redisStatus,
+		})
+	})
+
+	router.POST("/api/shorten", func(c *gin.Context) {
+		var req shortenRequest
+
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": "url is required",
+			})
+			return
+		}
+
+		if !isValidURL(req.URL) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": "url must be a valid http or https URL",
+			})
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+
+		shortCode, err := createShortLink(ctx, db, req.URL)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to create short link",
+			})
+			return
+		}
+
+		baseURL := getEnv("BASE_URL", "http://localhost:8080")
+
+		c.JSON(http.StatusOK, shortenResponse{
+			OriginalURL: req.URL,
+			ShortCode:   shortCode,
+			ShortURL:    baseURL + "/" + shortCode,
 		})
 	})
 
