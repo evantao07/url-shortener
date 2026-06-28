@@ -64,6 +64,7 @@ func connectRedis() *redis.Client {
 type shortenRequest struct {
 	URL         string `json:"url" binding:"required"`
 	CustomAlias string `json:"custom_alias"`
+	ExpiresAt   string `json:"expires_at"`
 }
 
 type shortenResponse struct {
@@ -98,14 +99,15 @@ func generateShortCode(length int) (string, error) {
 
 var errAliasTaken = errors.New("custom alias is already taken")
 
-func createShortLink(ctx context.Context, db *sql.DB, originalURL string, customAlias string) (string, error) {
+func createShortLink(ctx context.Context, db *sql.DB, originalURL string, customAlias string, expiresAt *time.Time) (string, error) {
 	if customAlias != "" {
 		_, err := db.ExecContext(
 			ctx,
-			"INSERT INTO urls (original_url, short_code, is_custom_alias) VALUES (?, ?, ?)",
+			"INSERT INTO urls (original_url, short_code, is_custom_alias, expires_at) VALUES (?, ?, ?, ?)",
 			originalURL,
 			customAlias,
 			true,
+			expiresAt,
 		)
 		if err != nil {
 			var mysqlErr *mysql.MySQLError
@@ -129,9 +131,10 @@ func createShortLink(ctx context.Context, db *sql.DB, originalURL string, custom
 
 		_, err = db.ExecContext(
 			ctx,
-			"INSERT INTO urls (original_url, short_code) VALUES (?, ?)",
+			"INSERT INTO urls (original_url, short_code, expires_at) VALUES (?, ?, ?)",
 			originalURL,
 			shortCode,
+			expiresAt,
 		)
 		if err == nil {
 			return shortCode, nil
@@ -228,10 +231,31 @@ func main() {
 			return
 		}
 
+		var expiresAt *time.Time
+
+		if req.ExpiresAt != "" {
+			parsedExpiresAt, err := time.Parse(time.RFC3339, req.ExpiresAt)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error": "expires_at must be a valid RFC3339 timestamp",
+				})
+				return
+			}
+
+			if !parsedExpiresAt.After(time.Now().UTC()) {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error": "expires_at must be in the future",
+				})
+				return
+			}
+
+			expiresAt = &parsedExpiresAt
+		}
+
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
 
-		shortCode, err := createShortLink(ctx, db, req.URL, req.CustomAlias)
+		shortCode, err := createShortLink(ctx, db, req.URL, req.CustomAlias, expiresAt)
 		if err != nil {
 			if errors.Is(err, errAliasTaken) {
 				c.JSON(http.StatusConflict, gin.H{
@@ -262,12 +286,13 @@ func main() {
 		defer cancel()
 
 		var originalURL string
+		var expiresAt sql.NullTime
 
 		err := db.QueryRowContext(
 			ctx,
-			"SELECT original_url FROM urls WHERE short_code = ?",
+			"SELECT original_url, expires_at FROM urls WHERE short_code = ?",
 			shortCode,
-		).Scan(&originalURL)
+		).Scan(&originalURL, &expiresAt)
 
 		if err == sql.ErrNoRows {
 			c.JSON(http.StatusNotFound, gin.H{
@@ -279,6 +304,13 @@ func main() {
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error": "failed to look up short link",
+			})
+			return
+		}
+
+		if expiresAt.Valid && time.Now().UTC().After(expiresAt.Time) {
+			c.JSON(http.StatusGone, gin.H{
+				"error": "short link has expired",
 			})
 			return
 		}
