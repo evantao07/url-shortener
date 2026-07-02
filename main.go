@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -18,6 +19,39 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
 )
+
+type shortenRequest struct {
+	URL         string `json:"url" binding:"required"`
+	CustomAlias string `json:"custom_alias"`
+	ExpiresAt   string `json:"expires_at"`
+}
+
+type shortenResponse struct {
+	OriginalURL string `json:"original_url"`
+	ShortCode   string `json:"short_code"`
+	ShortURL    string `json:"short_url"`
+}
+
+type statsResponse struct {
+	ShortCode    string        `json:"short_code"`
+	OriginalURL  string        `json:"original_url"`
+	ClickCount   uint64        `json:"click_count"`
+	ExpiresAt    *time.Time    `json:"expires_at"`
+	RecentClicks []clickRecord `json:"recent_clicks"`
+}
+
+type clickRecord struct {
+	IPAddress string    `json:"ip_address"`
+	UserAgent string    `json:"user_agent"`
+	Referrer  string    `json:"referrer"`
+	ClickedAt time.Time `json:"clicked_at"`
+}
+
+type cachedLink struct {
+	ID          uint64     `json:"id"`
+	OriginalURL string     `json:"original_url"`
+	ExpiresAt   *time.Time `json:"expires_at"`
+}
 
 func getEnv(key string, fallback string) string {
 	value := os.Getenv(key)
@@ -59,33 +93,6 @@ func connectRedis() *redis.Client {
 	})
 
 	return client
-}
-
-type shortenRequest struct {
-	URL         string `json:"url" binding:"required"`
-	CustomAlias string `json:"custom_alias"`
-	ExpiresAt   string `json:"expires_at"`
-}
-
-type shortenResponse struct {
-	OriginalURL string `json:"original_url"`
-	ShortCode   string `json:"short_code"`
-	ShortURL    string `json:"short_url"`
-}
-
-type statsResponse struct {
-	ShortCode    string        `json:"short_code"`
-	OriginalURL  string        `json:"original_url"`
-	ClickCount   uint64        `json:"click_count"`
-	ExpiresAt    *time.Time    `json:"expires_at"`
-	RecentClicks []clickRecord `json:"recent_clicks"`
-}
-
-type clickRecord struct {
-	IPAddress string    `json:"ip_address"`
-	UserAgent string    `json:"user_agent"`
-	Referrer  string    `json:"referrer"`
-	ClickedAt time.Time `json:"clicked_at"`
 }
 
 func isValidURL(rawURL string) bool {
@@ -381,34 +388,78 @@ func main() {
 	router.GET("/:shortCode", func(c *gin.Context) {
 		shortCode := c.Param("shortCode")
 
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
-		var urlID uint64
-		var originalURL string
-		var expiresAt sql.NullTime
+		cacheKey := "shortlink:" + shortCode
 
-		err := db.QueryRowContext(
-			ctx,
-			"SELECT id, original_url, expires_at FROM urls WHERE short_code = ?",
-			shortCode,
-		).Scan(&urlID, &originalURL, &expiresAt)
+		var link cachedLink
+		cachedValue, err := redisClient.Get(ctx, cacheKey).Result()
 
-		if err == sql.ErrNoRows {
-			c.JSON(http.StatusNotFound, gin.H{
-				"error": "short link not found",
-			})
-			return
-		}
+		if err == nil {
+			if err := json.Unmarshal([]byte(cachedValue), &link); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{
+					"error": "failed to read cached short link",
+				})
+				return
+			}
+		} else if err == redis.Nil {
+			var expiresAt sql.NullTime
 
-		if err != nil {
+			err := db.QueryRowContext(
+				ctx,
+				"SELECT id, original_url, expires_at FROM urls WHERE short_code = ?",
+				shortCode,
+			).Scan(&link.ID, &link.OriginalURL, &expiresAt)
+
+			if err == sql.ErrNoRows {
+				c.JSON(http.StatusNotFound, gin.H{
+					"error": "short link not found",
+				})
+				return
+			}
+
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{
+					"error": "failed to look up short link",
+				})
+				return
+			}
+
+			if expiresAt.Valid {
+				link.ExpiresAt = &expiresAt.Time
+			}
+
+			cacheBytes, err := json.Marshal(link)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{
+					"error": "failed to cache short link",
+				})
+				return
+			}
+
+			cacheTTL := 10 * time.Minute
+			if link.ExpiresAt != nil {
+				timeUntilExpiration := time.Until(*link.ExpiresAt)
+				if timeUntilExpiration > 0 && timeUntilExpiration < cacheTTL {
+					cacheTTL = timeUntilExpiration
+				}
+			}
+
+			if err := redisClient.Set(ctx, cacheKey, cacheBytes, cacheTTL).Err(); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{
+					"error": "failed to cache short link",
+				})
+				return
+			}
+		} else {
 			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "failed to look up short link",
+				"error": "failed to check short link cache",
 			})
 			return
 		}
 
-		if expiresAt.Valid && time.Now().UTC().After(expiresAt.Time) {
+		if link.ExpiresAt != nil && time.Now().UTC().After(*link.ExpiresAt) {
 			c.JSON(http.StatusGone, gin.H{
 				"error": "short link has expired",
 			})
@@ -430,7 +481,7 @@ func main() {
 		_, err = db.ExecContext(
 			ctx,
 			"INSERT INTO clicks (url_id, ip_address, user_agent, referrer) VALUES (?, ?, ?, ?)",
-			urlID,
+			link.ID,
 			c.ClientIP(),
 			c.Request.UserAgent(),
 			c.Request.Referer(),
@@ -442,7 +493,7 @@ func main() {
 			return
 		}
 
-		c.Redirect(http.StatusFound, originalURL)
+		c.Redirect(http.StatusFound, link.OriginalURL)
 	})
 
 	router.Run(":" + port)
