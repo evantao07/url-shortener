@@ -14,4 +14,7 @@ curl http://localhost:8080/health
 ***Easter egg number 1***
 
 docker exec -it url_shortener_mysql mysql -uroot -ppassword url_shortener
-curl.exe -X POST http://localhost:8080/api/shorten -H "Content-Type: application/json" -d "{\"url\":\"https://example.com\",\"expires_at\":\"2026-07-01T00:00:00Z\"}"
+curl.exe -X POST http://localhost:8080/api/shorten -H "Content-Type: application/json" -d "{\"url\":\"https://example.com\",\"expires_at\":\"2026-07-03T00:00:00Z\"}"
+
+curl.exe -i http://localhost:8080/
+
