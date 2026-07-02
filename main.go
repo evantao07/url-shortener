@@ -388,7 +388,7 @@ func main() {
 	router.GET("/:shortCode", func(c *gin.Context) {
 		shortCode := c.Param("shortCode")
 
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 
 		cacheKey := "shortlink:" + shortCode
@@ -455,20 +455,6 @@ func main() {
 		} else {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error": "failed to check short link cache",
-			})
-			return
-		}
-
-		if err == sql.ErrNoRows {
-			c.JSON(http.StatusNotFound, gin.H{
-				"error": "short link not found",
-			})
-			return
-		}
-
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "failed to look up short link",
 			})
 			return
 		}
