@@ -182,6 +182,23 @@ func isValidAlias(alias string) bool {
 	return pattern.MatchString(alias)
 }
 
+func allowShortenRequest(ctx context.Context, redisClient *redis.Client, ip string) (bool, error) {
+	key := "rate_limit:shorten:" + ip
+
+	count, err := redisClient.Incr(ctx, key).Result()
+	if err != nil {
+		return false, err
+	}
+
+	if count == 1 {
+		if err := redisClient.Expire(ctx, key, time.Minute).Err(); err != nil {
+			return false, err
+		}
+	}
+
+	return count <= 10, nil
+}
+
 func main() {
 	port := getEnv("PORT", "8080")
 
@@ -238,6 +255,23 @@ func main() {
 			})
 			return
 		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+
+		allowed, err := allowShortenRequest(ctx, redisClient, c.ClientIP())
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to check rate limit",
+			})
+			return
+		}
+
+		if !allowed {
+			c.JSON(http.StatusTooManyRequests, gin.H{
+				"error": "rate limit exceeded",
+			})
+			return
+		}
 
 		if !isValidURL(req.URL) {
 			c.JSON(http.StatusBadRequest, gin.H{
@@ -273,9 +307,6 @@ func main() {
 
 			expiresAt = &parsedExpiresAt
 		}
-
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
-		defer cancel()
 
 		shortCode, err := createShortLink(ctx, db, req.URL, req.CustomAlias, expiresAt)
 		if err != nil {
